@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from .clearing import build_bill
 from .database import immediate_transaction
+from .dates import normalize_tx_date
 from .schemas import BatchIn, BillCreateIn, TransactionIn
 
 
@@ -84,15 +85,16 @@ def ingest_batch(conn: sqlite3.Connection, batch: BatchIn) -> IngestStats:
         for serial_no, it in first_seen.items():
             if serial_no in existing:
                 continue  # 同号同值，忽略旧记录之外的本次录入
+            day = normalize_tx_date(it.tx_date)
             conn.execute(
                 """
                 INSERT INTO transactions
-                    (serial_no, card_no, tx_date, minute_of_day, operator,
+                    (serial_no, card_no, tx_date, day, minute_of_day, operator,
                      original_price, ingest_batch)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (it.serial_no, it.card_no, it.tx_date, it.minute_of_day,
-                 it.operator, it.original_price, batch_id),
+                (it.serial_no, it.card_no, it.tx_date, day,
+                 it.minute_of_day, it.operator, it.original_price, batch_id),
             )
             inserted += 1
 
@@ -106,39 +108,54 @@ def ingest_batch(conn: sqlite3.Connection, batch: BatchIn) -> IngestStats:
 
 
 def create_bill(conn: sqlite3.Connection, payload: BillCreateIn) -> dict:
-    """按日期开账：一次性确定当日全部已成功录入流水，计算并冻结快照。"""
-    tx_date = payload.tx_date
+    """按自然日开账：一次性确定当日全部已成功录入流水，计算并冻结快照。
+
+    入参日期可能是 ``YYYY-MM-DD`` / ``YYYYMMDD`` / ``YYYY-Www-D`` 任一写法，
+    统一归一化为自然日 ``day``；流水表按 ``day`` 取当日**全部写法**的流水
+    一起分组清分。账序从该自然日历史最大账序续编，整个过程在一个
+    ``BEGIN IMMEDIATE`` 事务内完成，并发开账各自拿到不重复的账序。
+    """
+    day = normalize_tx_date(payload.tx_date)
 
     with immediate_transaction(conn):
         rows = conn.execute(
             """
-            SELECT serial_no, card_no, tx_date, minute_of_day, operator, original_price
+            SELECT serial_no, card_no, tx_date, day, minute_of_day, operator,
+                   original_price
             FROM transactions
-            WHERE tx_date = ?
+            WHERE day = ?
             ORDER BY card_no, minute_of_day, serial_no
             """,
-            (tx_date,),
+            (day,),
         ).fetchall()
         tx_rows = [dict(r) for r in rows]
 
         if not tx_rows:
-            raise ValueError(f"日期 {tx_date} 尚无已成功录入的流水，无法开账")
+            raise ValueError(f"日期 {day} 尚无已成功录入的流水，无法开账")
+
+        # 清分引擎按“每卡每天”成组；三种写法已归一到同一自然日，
+        # 传给引擎的 tx_date 统一用归一化日，避免同卡同日被写法拆散。
+        for row in tx_rows:
+            row["tx_date"] = day
 
         bill_result = build_bill(tx_rows)
 
+        # 账序按自然日续编（含旧账：旧库迁移后 bills.day 已回填）；
+        # IMMEDIATE 事务串行化写操作，并发开账各取一个号，不会撞 UNIQUE(day, seq)
         seq_row = conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM bills WHERE tx_date = ?",
-            (tx_date,),
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM bills WHERE day = ?",
+            (day,),
         ).fetchone()
         seq = int(seq_row["next_seq"])
-        bill_no = f"B{tx_date.replace('-', '')}-{seq:03d}"
+        bill_no = f"B{day.replace('-', '')}-{seq:03d}"
 
         conn.execute(
             """
-            INSERT INTO bills (bill_no, tx_date, seq, tx_count, group_count, total_fare_cents)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO bills (bill_no, tx_date, day, seq, tx_count, group_count,
+                               total_fare_cents)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (bill_no, tx_date, seq, len(tx_rows), len(bill_result.groups),
+            (bill_no, day, day, seq, len(tx_rows), len(bill_result.groups),
              bill_result.total_fare_cents),
         )
 
@@ -217,11 +234,12 @@ def get_bill_summary(conn: sqlite3.Connection, bill_no: str) -> dict:
 
 def list_bills(conn: sqlite3.Connection, tx_date: str | None = None) -> list[dict]:
     if tx_date:
+        day = normalize_tx_date(tx_date)  # 非法日期 -> ValueError -> 400
         rows = conn.execute(
-            "SELECT * FROM bills WHERE tx_date = ? ORDER BY seq", (tx_date,)
+            "SELECT * FROM bills WHERE day = ? ORDER BY seq", (day,)
         ).fetchall()
     else:
-        rows = conn.execute("SELECT * FROM bills ORDER BY tx_date, seq").fetchall()
+        rows = conn.execute("SELECT * FROM bills ORDER BY day, seq").fetchall()
     return [dict(r) for r in rows]
 
 
@@ -297,8 +315,9 @@ def list_transactions(conn: sqlite3.Connection, tx_date: str | None,
     where: list[str] = []
     params: list = []
     if tx_date:
-        where.append("tx_date = ?")
-        params.append(tx_date)
+        # 三种写法指同一天，按归一化自然日查全；非法写法 -> ValueError -> 400
+        where.append("day = ?")
+        params.append(normalize_tx_date(tx_date))
     if card_no:
         where.append("card_no = ?")
         params.append(card_no)
@@ -310,10 +329,10 @@ def list_transactions(conn: sqlite3.Connection, tx_date: str | None,
     offset = (page - 1) * page_size
     rows = conn.execute(
         f"""
-        SELECT serial_no, card_no, tx_date, minute_of_day, operator,
+        SELECT serial_no, card_no, tx_date, day, minute_of_day, operator,
                original_price, ingest_batch, ingested_at
         FROM transactions {where_sql}
-        ORDER BY tx_date, minute_of_day, serial_no
+        ORDER BY day, minute_of_day, serial_no
         LIMIT ? OFFSET ?
         """,
         [*params, page_size, offset],

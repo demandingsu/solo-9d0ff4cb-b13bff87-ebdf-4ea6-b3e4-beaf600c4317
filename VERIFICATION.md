@@ -1,172 +1,151 @@
-# 实测报告（2026-12-03）
+# 实测报告（2026-12-04，多日期写法日账修复）
 
 本文件记录交付前在本工作环境中的真实验证结果。所有金额单位均为**分**。
 
-## 1. 环境
+## 1. 修复的问题
 
-- 宿主：Linux 6.8（Debian 系），Python 3.11.2，非 root（uid 1001）。
-- 依赖按 `requirements.txt` 锁定版本安装并实测：`fastapi==0.165.1`、
-  `uvicorn[standard]==0.55.0`、`pydantic==2.14.4`（另装 `httpx==0.29.0` 仅供 TestClient）。
-- 服务以与容器 `CMD` 等价的命令真实启动：
-  `CLEARING_DB_PATH=/tmp/clearing-final/clearing.db python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000`
-- 本沙箱**没有 Docker/Compose 可执行文件、没有 `/var/run/docker.sock`、无 sudo**，
-  且访问 `registry-1.docker.io` 超时（PyPI 可达），因此无法在本机真正
-  `docker compose up --build`；Compose/Dockerfile 已做静态校验，
-  容器内运行的同一套代码与依赖已通过真实 HTTP 实测（见第 4–7 节）。
-  具备 Docker 的环境可直接 `bash scripts/demo_compose.sh` 复现全部流程。
+车载机对同一自然日可能用三种写法上报：`2026-12-03`、`20261203`、`2026-W49-4`。
+修复前系统只按字符串 `tx_date` 匹配，导致：
 
-## 2. 自动化测试
+1. **日账漏算**：按 `2026-12-03` 开账只冻结该写法的流水，另外两种写法的
+   同日刷卡不参与分组清分；按日查流水/账单也只回一种写法的数据。
+2. **换写法开账 500**：用 `20261203` 再开账时，账单号仍按当天日期拼成
+   `B20261203-001`，与已存在账单撞 `PRIMARY KEY`，`sqlite3.IntegrityError`
+   未被捕获，接口直接 500（已复现，见第 4 节）。
+3. 实测中另发现并修复一个**并发 500 隐患**：Starlette 线程池在高并发下
+   可能让同一请求的 SQLite 连接创建/关闭落在不同线程，触发
+   `sqlite3.ProgrammingError: ... only be used in that same thread`。
 
-命令：`PYTHONPATH=/tmp/pylibs python3 -m unittest discover -s tests -v`
+## 2. 修复方案
 
-结果：**Ran 17 tests … OK**（含引擎 14 项 + API 3 项）。
+| 改动 | 文件 | 说明 |
+| --- | --- | --- |
+| 新增日期归一化 | `app/dates.py` | 纯标准库把 `YYYY-MM-DD` / `YYYYMMDD` / `YYYY-Www-D` 统一换算为自然日 `YYYY-MM-DD`；非法/越界日期一律拒绝（紧凑与周日期自行严格解析，不依赖 `date.fromisoformat` 的宽松行为） |
+| 入口校验 | `app/schemas.py` | 录入校验三种写法合法性但**保留原始写法**；开账入参直接归一化；流水响应增加 `day` 字段 |
+| 存储口径 | `app/database.py` | 新表 `transactions`/`bills` 增加 `day` 列与 `idx_tx_day_card` 索引、唯一约束改为 `UNIQUE(day, seq)`；`tx_date` 继续存原始写法 |
+| 旧库迁移 | `app/database.py::migrate` | 启动时给旧表补 `day` 列并按历史写法回填，迁移幂等；旧索引/旧数据/旧账单全部保留 |
+| 清分开账 | `app/services.py` | 按 `day` 取当日**全部写法**的流水一起分组；账序 `MAX(seq)+1` 按自然日续编；新账账期与账单号 `BYYYYMMDD-NNN` 用归一化日；事务内完成，`BEGIN IMMEDIATE` 串行化 |
+| 按日查询 | `app/services.py` | 流水/账单列表对入参归一化后按 `day` 查全，非法查询参数返回 400 |
+| 并发连接 | `app/database.py::connect` | `check_same_thread=False`（连接仍每请求独占、不共享），配合 WAL + `busy_timeout` + IMMEDIATE 事务 |
 
-覆盖要点：
+兼容性约定：
 
-- 60 分钟窗口**严格小于**边界：分钟 `0/59` 同组、`60` 拆新组、`119` 与组首 60 同组、`120` 再拆；
-- 同分钟按流水号自然序（`S1 < S9 < S10`）；跨卡独立分组且卡号有序；
-- 余分按小数余数降序、同余按流水号：
-  - `[200(S-001),100(S-002)]`、组票款 200 → 余数 100/200，余分给余数更大的 `S-002`：`133/67`；
-  - 同价奇数 `[301,301]` → 余数相同，流水号小者补分：`151/150`；
-  - 三笔原价 1 → 唯一余分给自然序最小的 `A1`：`1/0/0`；
-- 精确比例无余分 `[200,300,100]`（组票款 300）→ `100/150/50`；
-- **2000 组随机数据**不变量：每组 `Σ分款=组票款`、每笔 `0≤分款≤原价`、
-  补分总数=余分池、账单 `seq` 连续；
-- API：同号同值忽略、库内/批内异值 `409` 且整批回滚、参数校验 `422`、
-  `HH:MM` 分钟兼容、开账汇总、分页、补传后新账重分组、旧账快照不变、
-  新建 TestClient 指向同一 DB 文件模拟重启后逐字段一致。
+- 旧账单凭原号查到的**汇总与各页明细逐字段不变**，旧账 `bills.tx_date`
+  保留原写法（如 `20261203`）；只有新账使用 `YYYY-MM-DD`。
+- 三种写法的录入、查询、开账入口全部继续可用；原有 ISO 写法行为不变。
 
-## 3. 端到端剧情数据（与 `scripts/e2e_verify.py` 一致）
+## 3. 环境
 
-业务日期 `2026-12-03`，三个运营方（一/二/三公司），三张卡。
+- 宿主：Linux 6.8，Python 3.11.2（系统 Python 无 pip，经 `get-pip.py` 装到
+  `/tmp/pylibs`，运行时 `PYTHONPATH=/tmp/pylibs/lib/python3.11/site-packages`）。
+- 依赖与 `requirements.txt` 锁定版本一致：`fastapi==0.165.1`、
+  `uvicorn[standard]==0.55.0`、`pydantic==2.14.4`，测试用 `httpx==0.29.0`。
+- SQLite 运行库 3.40.1（WAL 模式）。
+- 服务以与容器 `CMD` 等价的 uvicorn 命令真实启动并打真实 HTTP。
+- 本沙箱**无 docker / docker compose 可执行文件**（`docker: command not found`），
+  无法在本机实际构建镜像；Compose/Dockerfile/演示脚本已做 YAML 与
+  `bash -n`/`py_compile` 静态校验，容器内运行的同一套代码与依赖已通过真实
+  HTTP 实测。具备 Docker 的环境可直接 `bash scripts/demo_compose.sh` 与
+  `bash scripts/demo_legacy_compose.sh` 复现。
 
-首批（开第一账 `B20261203-001`，4 笔）：
+## 4. 故障复现（修复前代码）
 
-| seq | 组 | 流水号 | 卡 | 当天分钟 | 运营方 | 原价 | 组票款 | 基础取整 | 补分 | 最终分款 | 余数名次 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 1 | S-001 | C001 | 600 (10:00) | 一公司 | 200 | 200 | 133 | 0 | **133** | 2 |
-| 2 | 1 | S-002 | C001 | 659 (10:59) | 二公司 | 100 | 200 | 66 | 1 | **67** | 1 |
-| 3 | 2 | S-101 | C002 | 480 (08:00) | 一公司 | 300 | 300 | 150 | 0 | **150** | 1 |
-| 4 | 2 | S-102 | C002 | 500 (08:20) | 二公司 | 300 | 300 | 150 | 0 | **150** | 2 |
+用三种写法各录 1 笔同自然日流水后（脚本 `/tmp/repro/repro.py`，对照测试已固化到
+`tests/test_dates_mixed.py`）：
 
-第一账运营方应收：**一公司 283 分（2 笔）、二公司 217 分（2 笔）**，合计 **500分**。
-其中组 1 两笔小数余数为 1/3 与 2/3，余分按余数大小补给流水号更大的 S-002，
-证明“余数优先于流水号”。
+- `GET /api/transactions?tx_date=2026-12-03` 只回 `['T1']`（漏 T2/T3）；
+- `POST /api/bills {"tx_date":"2026-12-03"}` 成功但 `tx_count=1`（应为 3）；
+- `POST /api/bills {"tx_date":"20261203"}` 抛
+  `sqlite3.IntegrityError: UNIQUE constraint failed: bills.bill_no` → HTTP 500。
 
-补传（4 笔旧刷卡，全部成功入库）：
+修复后同一脚本输出：三种写法按日查询均回 3 笔；两次开账分别为
+`B20261203-001`、`B20261203-002`，均 201、`tx_count=3`，无 500。
 
-| 流水号 | 卡 | 分钟 | 运营方 | 原价 | 设计意图 |
-| --- | --- | --- | --- | --- | --- |
-| S-000 | C001 | 540 (09:00) | 三公司 | 500 | 与旧组首 S-001@600 **恰好相差 60 分钟** → 严格规则下独立成组 |
-| S-003 | C001 | 630 (10:30) | 三公司 | 300 | 落入 S-001 锚定窗口（差 30 分钟），组票款由 200 抬到 300 |
-| S-201 | C003 | 450 (07:30) | 三公司 | 501 | 与 S-202 同价同余（250.5），平局按流水号补分 |
-| S-202 | C003 | 465 (07:45) | 一公司 | 501 | 同上 |
+## 5. 自动化测试
 
-开第二账 `B20261203-002`（8 笔 / 4 组 / 合计 **1601 分**），实际落库结果：
+命令：`PYTHONPATH=/tmp/pylibs/lib/python3.11/site-packages python3 -m unittest discover -s tests -v`
+日志：[docs/unittest.log](unittest.log)。
 
-| seq | 组 | 流水号 | 组窗口 | 组票款 | 基础 | 补分 | 分款 | 归属运营方 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 1 | S-000 | C001 540–540 | 500 | 500 | 0 | **500** | 三公司 |
-| 2 | 2 | S-001 | C001 600–659 | 300 | 100 | 0 | **100** | 一公司 |
-| 3 | 2 | S-003 | C001 600–659 | 300 | 150 | 0 | **150** | 三公司 |
-| 4 | 2 | S-002 | C001 600–659 | 300 | 50 | 0 | **50** | 二公司 |
-| 5 | 3 | S-101 | C002 480–500 | 300 | 150 | 0 | **150** | 一公司 |
-| 6 | 3 | S-102 | C002 480–500 | 300 | 150 | 0 | **150** | 二公司 |
-| 7 | 4 | S-201 | C003 450–465 | 501 | 250 | 1 | **251** | 三公司 |
-| 8 | 4 | S-202 | C003 450–465 | 501 | 250 | 0 | **250** | 一公司 |
+结果：**Ran 26 tests … OK**（原 17 项无回归 + 新增 9 项）。
 
-第二账运营方应收：**一公司 500（3 笔）、二公司 200（2 笔）、三公司 901（3 笔）**，
-合计 1601 = 各组票款 500+300+300+501。
+新增 `tests/test_dates_mixed.py` 覆盖：
 
-**补传引起的重新分组证据**：同一卡号 C001 在旧账中是
-`[S-001@600, S-002@659]` 一个组（票款 200，分款 133/67）；
-补传后新账中变为 `[S-000@540]` 独立组（恰好 60 分钟边界）与
-`[S-001@600, S-003@630, S-002@659]` 三组笔窗口（票款抬到 300，分款变为 100/150/50）。
-旧账 `B20261203-001` 仍永久保留 4 笔、2 组、283/217 的原结果。
+- 归一化纯函数：三种写法等价、ISO 周年换算、空白容忍、非法/越界日期拒绝；
+- 混写法 API：录入保留原写法且 `day` 归一、任一写法按日查全、
+  任一写法开账同自然日且 3 笔同组、三种写法连开三账序号 001/002/003 不撞号、
+  非法日期分别返回 422/400 而非 500；
+- **旧库迁移**：手工构造无 `day` 列、混三种写法且带旧账 `B20261203-001`
+  的修复前库，启动迁移后旧账汇总/逐页明细逐字段不变、新账从 001 续为 002
+  且纳入全部 5 笔、重复“重启”迁移幂等；
+- **并发开账**：5 线程同时开账，全部 201 且账序 1..5 唯一（TestClient 层）。
 
-## 4. 端到端实测结果（真实 HTTP，最终代码 + 全新库）
+## 6. 端到端实测（真实 HTTP，全新库）
 
-命令：`python3 scripts/e2e_verify.py --base http://127.0.0.1:8000 --snapshot /tmp/clearing-final/snapshot.json`
+剧情脚本 `scripts/e2e_verify.py`（在原 34 项检查上新增“步骤 11b”混写法 10 项）。
 
-结果：**34 项检查全部通过（0 失败，进程退出码 0）**，日志 `/tmp/clearing-final/e2e-run.log`。
+- 首次运行：**44 项检查全部通过，退出码 0**，日志 [docs/e2e-run.log](e2e-run.log)。
+  原有两张账单明细哈希与修复前完全相同，证明清分算法零回归：
 
-关键实测输出摘录：
+  ```
+  sha256(bill1 items) = 6d9575e5bdaead4943430b031c41edba7b646fedf0aeb11368b47e0ec8ce2537
+  sha256(bill2 items) = 5eef3e98f55e2a4025787c09e9a6a3b8633aae409d03e293a6a0e91dfa3d2fec
+  ```
 
-- 首批录入：`received=4 inserted=4 ignored=0`；
-- 同号同值重发 S-001：`inserted=0 ignored=1`；
-- 异值冲突批（S-001 原价 200→999 并夹带 S-EVIL）：`HTTP 409 {"error":"batch_conflict",
-  "conflicts":[{"serial_no":"S-001","existing_price":200,"incoming_price":999}]}`，
-  随后 `GET /api/transactions` 确认 S-EVIL 不存在、S-001 原价仍为 200；
-- 同批内 `DUP` 两笔异值：`409` 且 DUP 未落库；
-- 第一账：`B20261203-001`，4 笔 / 2 组 / 500 分，一 283、二 217；
-- 第一账 `page_size=2` 两页：第 1 页 `[(1,S-001,组1,133),(2,S-002,组1,67)]`，
-  第 2 页 `[(3,S-101,组2,150),(4,S-102,组2,150)]`；
-- 补传：`inserted=4`；
-- 补传后续取旧账：全量明细与补传前快照 `canonical JSON` 完全相等，
-  汇总运营方合计不变，`page_size=2` 逐页拼接顺序不变（3 项断言）；
-- 第二账（用别名 `{"date": ...}` 开账）：`B20261203-002`，8 笔 / 4 组 / 1601 分，
-  一 500、二 200、三 901；
-- 第二账 `page_size=3` 三页均 200、`total_pages=3`，分页拼接与全量固定顺序逐字段一致；
-- 分组视图结构实测：
-  `[(1,'C001',540,540,1,500),(2,'C001',600,659,3,300),(3,'C002',480,500,2,300),(4,'C003',450,465,2,501)]`；
-- 账单列表 `[B20261203-001, B20261203-002]`；不存在账单 `404`；
-- `/docs` 返回 `HTTP 200`，页面标题 `公交联运清分服务 - Swagger UI`；
-  `/openapi.json` 含全部路由；
-- 别名路由 `POST /api/transactions` 实测 200 并接受 `"minute_of_day":"08:00"`。
+- 混写法新增实测（自然日 2026-12-04，日志同上）：3 笔三种写法录入后，
+  任一写法查询都查全；紧凑写法开账 201（修复前为 500），
+  `3 笔 / 1 组 / 200 分`、账期归一为 `2026-12-04`；周日期写法再开账
+  续号 `B20261204-002`；非法周日期 422、非法查询参数 400。
+- 杀掉进程后用**同一 SQLite 文件**重启，`--verify-restart` **10 项全部通过**，
+  日志 [docs/e2e-restart.log](e2e-restart.log)：两账汇总与全量明细 sha256
+  与重启前逐字段一致，分款总和守恒，分页首页可用。
 
-快照哈希（两次独立全新数据库运行完全相同，证明结果确定性）：
+## 7. 并发开账实测（真实 HTTP，6 并行）
 
-```
-sha256(bill1 items) = 6d9575e5bdaead4943430b031c41edba7b646fedf0aeb11368b47e0ec8ce2537
-sha256(bill2 items) = 5eef3e98f55e2a4025787c09e9a6a3b8633aae409d03e293a6a0e91dfa3d2fec
-```
+脚本 `/tmp/repro/concurrent_http.py`（逻辑同 `tests` 并发用例，走真实 uvicorn）：
+对同一自然日以 6 个并行请求（三种写法各 2 次）同时开账。
 
-## 5. 重启持久化实测
+- 修复前：6 个请求全部 500（线程检查异常，事务均回滚，库中无脏账单）。
+- 修复后：**6 个全部 201，账序 `B20261205-001` … `B20261205-006` 各一个，
+  无重号、无 500**，日志 [docs/concurrent-bill.log](concurrent-bill.log)；
+  直查 SQLite 确认 6 行账单 `seq` 为 1..6。
 
-做法：`kill` 掉 uvicorn 进程后，用**同一 SQLite 文件**重新启动新进程（等价于
-`docker compose restart` / 容器重建后挂载卷不变），再执行：
+## 8. 修复前旧库迁移实测（真实 HTTP）
 
-`python3 scripts/e2e_verify.py --verify-restart --snapshot /tmp/clearing-final/snapshot.json`
+- 造数：`python3 -I scripts/legacy/build_legacy_db.py <db>` 生成无 `day` 列、
+  5 笔混三种写法流水、含旧账 `B20261203-001`（只冻结 2 笔，模拟漏算）的旧库。
+- 服务指向旧库启动即自动迁移；`scripts/legacy/verify_legacy_db.py` 实测
+  **15 项全部通过**，日志 [docs/legacy-migration.log](legacy-migration.log)：
+  - 三种写法按日查询均查全 5 笔且 `day` 全为 `2026-12-03`；
+  - 旧账凭原号：汇总（2 笔/1 组/200 分，运营方 133+67）、`page_size=1`
+    两页明细与造数快照逐字段一致，账期列仍为 `20261203`；
+  - 周日期写法开新账 → `B20261203-002`（从历史最大账序续号），
+    账期 `2026-12-03`、纳入全部 5 笔（含旧账漏算的 3 笔），分款守恒；
+  - 开完新账旧账仍原样；非法日期 422/400。
+- 重启进程后再跑一遍：**15 项全部通过**，日志
+  [docs/legacy-migration-restart.log](legacy-migration-restart.log)，
+  服务日志无 error，证明迁移幂等、快照持久。
+- 直查迁移后库结构：`transactions`/`bills` 均已补 `day` 列，三种历史写法
+  回填到同一 `day`；新旧索引并存；`bill_items` 旧账两行内容未改。
 
-结果：**10 项全部通过**（日志 `/tmp/clearing-final/e2e-restart.log`）：
+## 9. 部署工件校验
 
-- 两账汇总的笔数（4/8）、票款合计（500/1601）、运营方合计与开账时一致；
-- 两账全量明细重启后 `sha256` 与重启前快照**逐字段一致**；
-- 分款总和仍守恒；重启后分页首页可用。
+- `docker-compose.yml` YAML 解析通过（命名卷 `clearing-data:/data`、
+  `CLEARING_DB_PATH=/data/clearing.db`、端口 8000）；`Dockerfile` 未改，
+  仍为 `python:3.12-slim` + 健康检查 + uvicorn 入口。
+- `bash -n scripts/demo_compose.sh scripts/demo_legacy_compose.sh` 通过；
+  `python3 -m py_compile app/*.py scripts/e2e_verify.py scripts/legacy/*.py` 通过；
+  `GET /docs` 真实 HTTP 返回 200，OpenAPI 中日期字段描述已更新为三种写法。
 
-## 6. SQLite 存储层直查
+## 10. 未完成项与已知限制
 
-用标准库 `sqlite3` 直接打开库文件核对（服务运行中，WAL 模式）：
-
-- 表：`transactions / bills / bill_operators / bill_groups / bill_items`；
-- `transactions` 恰为 **8 行**（4 首笔 + 4 补传；重复/冲突批次均未产生行）；
-- `bills` 2 行：`B20261203-001(seq=1,4笔,2组,500)`、`B20261203-002(seq=2,8笔,4组,1601)`；
-- `bill_groups` 6 行、`bill_items` 12 行（4+8）；
-- 逐账 `SUM(bill_items.share_cents) = bills.total_fare_cents`：500=500、1601=1601。
-
-## 7. 部署工件校验
-
-- `docker-compose.yml` YAML 解析通过：服务 `clearing`，`build: .`，
-  端口 `8000:8000`，环境 `CLEARING_DB_PATH=/data/clearing.db`，
-  命名卷 `clearing-data:/data`，`restart: unless-stopped`；
-- `Dockerfile` 基于 `python:3.12-slim`，先装 `requirements.txt` 再拷 `app/`，
-  内置 `HEALTHCHECK`（标准库 urllib 打 `/api/health`），
-  `CMD ["uvicorn","app.main:app","--host","0.0.0.0","--port","8000"]`；
-- 在干净目标目录按 `requirements.txt` 全新安装成功，版本与实测一致；
-- `bash -n scripts/demo_compose.sh` 通过；`python3 -m py_compile app/*.py scripts/e2e_verify.py` 通过。
-
-## 8. 未完成项与已知限制
-
-1. **未在本沙箱实际执行 Docker Compose 构建/启动**：环境无 docker CLI/守护进程、
-   无 socket、非 root，且 Docker Hub  registry 连通性超时。Compose/Dockerfile 仅完成
-   静态与依赖可复现性校验；等价运行（同一 uvicorn 入口、同一锁定依赖、同一代码）
-   已完成全部实测。目标环境执行 `bash scripts/demo_compose.sh` 即可自动完成
-   「compose 启动 → 34 项剧情实测 → 容器重启 → 10 项持久化比对」。
-2. 未做身份认证/鉴权与多租户隔离（任务未要求；定位为试点内网服务，
-   如需上线应在反向代理或 FastAPI 层加令牌）。
-3. 账单为**不可变快照**，不提供流水冲正/删除/改账接口；错误数据在批量入口
-   按“同号同值忽略、异值整批退回”拦截，补传只允许追加新流水并另开新账。
-4. 流水号排序采用自然序（数字段按数值），对纯数字定长、零填充、字母前缀均符合直觉；
-   若平台有明确的流水号排序规约，仅需调整 `app/clearing.py:serial_sort_key`。
-5. 未做大规模性能压测；SQLite WAL + 每请求连接 + `BEGIN IMMEDIATE`/`busy_timeout`
-   满足试点规模；接口限制单批 ≤5000 笔、分页 ≤500/页，需要时可再加游标分页与索引。
+1. **未在本沙箱实际执行 Docker Compose 构建/启动**：环境无 docker CLI
+   （与上一轮相同的限制）。已提供 `scripts/demo_compose.sh`（标准剧情）与
+   `scripts/demo_legacy_compose.sh`（旧库迁移，含把造好的旧库 `cp` 进数据卷、
+   重启复测），目标环境可直接复现；容器内同一代码/依赖已在本地等价跑通。
+2. 日期归一化只识别约定的三种写法；其他写法（如 `2026/12/03`）在入口被
+   422/400 拒绝，不会静默当成另一天。若后续车载机新增写法，只需扩展
+   `app/dates.py`。
+3. 旧库迁移为启动时在线补列回填（`ALTER TABLE ADD COLUMN` + 按写法 `UPDATE`），
+   超大型旧库的回填耗时未做压测；试点数据量下无影响。
+4. 账单仍为不可变快照，无冲正/删账接口；并发安全依赖单实例 SQLite
+   （WAL + IMMEDIATE + busy_timeout），未涉及多实例共享存储场景。

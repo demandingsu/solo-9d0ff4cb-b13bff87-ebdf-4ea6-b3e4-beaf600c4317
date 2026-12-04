@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic import AliasChoices
 
+from .dates import SUPPORTED_DATE_DESC, normalize_tx_date
+
 
 def _validate_iso_date(value: str) -> str:
+    """归一化日期写法（YYYY-MM-DD / YYYYMMDD / YYYY-Www-D）并校验合法性。"""
     try:
-        date.fromisoformat(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("日期必须是 YYYY-MM-DD 格式") from exc
-    return value
+        return normalize_tx_date(value)
+    except ValueError as exc:
+        raise ValueError(f"日期必须是 {SUPPORTED_DATE_DESC} 且为合法日期：{exc}") from exc
 
 
 def _coerce_scalar_str(value):
@@ -31,7 +32,11 @@ class TransactionIn(BaseModel):
 
     serial_no: str = Field(min_length=1, max_length=64, description="流水号（同号同值幂等）")
     card_no: str = Field(min_length=1, max_length=64, description="卡号")
-    tx_date: str = Field(min_length=8, max_length=10, description="日期 YYYY-MM-DD")
+    tx_date: str = Field(
+        min_length=8,
+        max_length=10,
+        description=f"上报原始日期写法，支持 {SUPPORTED_DATE_DESC}",
+    )
     minute_of_day: int = Field(ge=0, le=1439, description="当天分钟数 0..1439；也接受 HH:MM")
     operator: str = Field(min_length=1, max_length=64, description="运营方名称")
     original_price: int = Field(gt=0, le=100_000_000, description="原价，正整数分")
@@ -41,10 +46,14 @@ class TransactionIn(BaseModel):
     def _coerce_str_fields(cls, value):
         return _coerce_scalar_str(value)
 
-    @field_validator("tx_date")
+    @field_validator("tx_date", mode="before")
     @classmethod
     def _check_date(cls, value: str) -> str:
-        return _validate_iso_date(value)
+        """先归一化校验合法性；通过后原样保留上报写法（归一化在入库时另存 day 列）。"""
+        if not isinstance(value, str):
+            raise ValueError(f"日期必须是字符串，支持 {SUPPORTED_DATE_DESC}")
+        normalize_tx_date(value)  # 仅做合法性校验，抛 ValueError -> 422
+        return value.strip()
 
     @field_validator("minute_of_day", mode="before")
     @classmethod
@@ -97,12 +106,13 @@ class BillCreateIn(BaseModel):
         min_length=8,
         max_length=10,
         validation_alias=AliasChoices("tx_date", "date"),
-        description="开账日期 YYYY-MM-DD",
+        description=f"开账日期，支持 {SUPPORTED_DATE_DESC}；按自然日归一化处理",
     )
 
     @field_validator("tx_date")
     @classmethod
     def _check_date(cls, value: str) -> str:
+        # 开账入口直接归一化：三种写法指同一天时，开的是同一张自然日账
         return _validate_iso_date(value)
 
 
@@ -180,6 +190,7 @@ class TransactionOut(BaseModel):
     serial_no: str
     card_no: str
     tx_date: str
+    day: str
     minute_of_day: int
     operator: str
     original_price: int

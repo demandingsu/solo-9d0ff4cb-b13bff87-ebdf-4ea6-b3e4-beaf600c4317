@@ -338,6 +338,47 @@ def run_scenario(base: str, snapshot_path: Path, rep: Reporter):
     status, _ = call(base, "GET", "/api/bills/NO-SUCH-BILL")
     rep.check("不存在账单返回 404", status == 404, f"status={status}")
 
+    rep.section("步骤 11b：三种日期写法（YYYY-MM-DD / YYYYMMDD / YYYY-Www-D）同日等价")
+    # 换一个自然日 2026-12-04，三种写法各录一笔（同卡、60 分钟内应成一组）
+    mixed = [
+        {"serial_no": "M-1", "card_no": "CM", "tx_date": "2026-12-04",
+         "minute_of_day": 600, "operator": "一公司", "original_price": 200},
+        {"serial_no": "M-2", "card_no": "CM", "tx_date": "20261204",
+         "minute_of_day": 610, "operator": "二公司", "original_price": 100},
+        {"serial_no": "M-3", "card_no": "CM", "tx_date": "2026-W49-5",
+         "minute_of_day": 620, "operator": "三公司", "original_price": 100},
+    ]
+    status, data = call(base, "POST", "/api/transactions/batch",
+                        body={"transactions": mixed})
+    rep.check("混写法 3 笔录入成功 inserted=3",
+              status == 200 and data.get("inserted") == 3, str(data))
+    for spelling in ("2026-12-04", "20261204", "2026-W49-5"):
+        status, page = call(base, "GET", "/api/transactions",
+                            query={"tx_date": spelling, "page_size": 100})
+        serials = {it["serial_no"] for it in page["items"]}
+        rep.check(f"按日查询 {spelling} 查全同自然日 3 笔",
+                  status == 200 and serials == {"M-1", "M-2", "M-3"}, str(serials))
+    # 用紧凑写法开账：不再 500，且 3 笔一起清分成 1 组、票款 200
+    status, bm = call(base, "POST", "/api/bills", body={"tx_date": "20261204"})
+    rep.check("紧凑日期开账 201（修复前为 500 撞号）", status == 201, str(bm))
+    rep.check("混写法同自然日一次开账：3 笔 / 1 组 / 200 分，账期归一为 YYYY-MM-DD",
+              status == 201 and (bm.get("tx_count"), bm.get("group_count"),
+                                 bm.get("total_fare_cents"), bm.get("tx_date"))
+              == (3, 1, 200, "2026-12-04"), str(bm))
+    # 再用周日期写法开第二账：续号 -002，账单号不撞
+    status, bm2 = call(base, "POST", "/api/bills", body={"tx_date": "2026-W49-5"})
+    rep.check("周日期写法再开账 -> B20261204-002 续号成功",
+              status == 201 and bm2.get("bill_no") == "B20261204-002", str(bm2))
+    status, day_bills = call(base, "GET", "/api/bills", query={"tx_date": "2026-12-04"})
+    rep.check("按自然日列出两张新账",
+              [b["bill_no"] for b in day_bills] == ["B20261204-001", "B20261204-002"],
+              str(day_bills))
+    # 非法日期写法：422/400，而不是 500
+    status, _ = call(base, "POST", "/api/bills", body={"tx_date": "2026-W54-1"})
+    rep.check("非法周日期开账返回 422", status == 422, f"status={status}")
+    status, _ = call(base, "GET", "/api/transactions", query={"tx_date": "nonsense"})
+    rep.check("非法日期查询返回 400", status == 400, f"status={status}")
+
     rep.section("步骤 12：落盘快照（供重启后比对）")
     snapshot = {
         "base": base,

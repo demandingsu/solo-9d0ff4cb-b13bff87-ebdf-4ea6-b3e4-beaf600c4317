@@ -48,6 +48,8 @@ app = FastAPI(
     description=(
         "公交联运试点票款清分：\n\n"
         "- 批量录入刷卡流水（流水号/卡号/日期/当天分钟/运营方/原价分）；\n"
+        "- 日期支持 YYYY-MM-DD、YYYYMMDD、YYYY-Www-D 三种写法，按自然日归一化，"
+        "同一自然日的混写法流水一起分组清分、按日查全；\n"
         "- 同号同值忽略，同号异值整批退回；\n"
         "- 每卡每天按分钟、流水号排序，组首锚定不足 60 分钟成组；\n"
         "- 组票款取最高原价，按原价比例向下取整到分，余分按小数余数"
@@ -151,7 +153,10 @@ def post_batch(batch: BatchIn, conn=Depends(get_db)):
     summary="查询已成功录入的原始流水（可按日期/卡号过滤）",
 )
 def get_transactions(
-    tx_date: str | None = Query(default=None, description="YYYY-MM-DD"),
+    tx_date: str | None = Query(
+        default=None,
+        description="按自然日过滤，支持 YYYY-MM-DD、YYYYMMDD、YYYY-Www-D，三种写法查同一天",
+    ),
     card_no: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=500),
@@ -189,7 +194,10 @@ def post_bill(payload: BillCreateIn, conn=Depends(get_db)):
     summary="列出账单（可按日期过滤，按账序号升序）",
 )
 def get_bills(
-    tx_date: str | None = Query(default=None, description="YYYY-MM-DD"),
+    tx_date: str | None = Query(
+        default=None,
+        description="按自然日过滤，支持 YYYY-MM-DD、YYYYMMDD、YYYY-Www-D",
+    ),
     conn=Depends(get_db),
 ):
     return services.list_bills(conn, tx_date)

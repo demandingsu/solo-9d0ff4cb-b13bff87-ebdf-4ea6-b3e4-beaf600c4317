@@ -1,4 +1,4 @@
-/tmp/pylibs/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+/tmp/pylibs/lib/python3.11/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
   from starlette.testclient import TestClient as TestClient  # noqa
 test_batch_idempotent_and_conflict_rejects_whole_batch (test_api.ApiTestCase.test_batch_idempotent_and_conflict_rejects_whole_batch) ... ok
 test_bill_snapshot_backfill_regroup_and_restart (test_api.ApiTestCase.test_bill_snapshot_backfill_regroup_and_restart) ... ok
@@ -17,8 +17,17 @@ test_strict_60_minute_boundary (test_clearing.GroupWindowTests.test_strict_60_mi
 test_random_groups_sum_and_cap (test_clearing.InvariantPropertyTests.test_random_groups_sum_and_cap) ... ok
 test_natural_order (test_clearing.SerialSortKeyTests.test_natural_order) ... ok
 test_numeric_strings (test_clearing.SerialSortKeyTests.test_numeric_strings) ... ok
+test_concurrent_billing_gets_distinct_seq (test_dates_mixed.ConcurrentBillTests.test_concurrent_billing_gets_distinct_seq) ... ok
+test_migration_backfills_day_and_preserves_legacy_bill (test_dates_mixed.LegacyDbMigrationTests.test_migration_backfills_day_and_preserves_legacy_bill) ... ok
+test_migration_idempotent_across_restarts (test_dates_mixed.LegacyDbMigrationTests.test_migration_idempotent_across_restarts) ... ok
+test_ingest_keeps_raw_spelling_but_groups_by_natural_day (test_dates_mixed.MixedSpellingsApiTests.test_ingest_keeps_raw_spelling_but_groups_by_natural_day) ... ok
+test_invalid_date_spelling_is_rejected_not_500 (test_dates_mixed.MixedSpellingsApiTests.test_invalid_date_spelling_is_rejected_not_500) ... ok
+test_invalid_dates_rejected (test_dates_mixed.NormalizeDateTests.test_invalid_dates_rejected) ... ok
+test_normalized_is_iso_calendar_date (test_dates_mixed.NormalizeDateTests.test_normalized_is_iso_calendar_date) ... ok
+test_three_spellings_same_day (test_dates_mixed.NormalizeDateTests.test_three_spellings_same_day) ... ok
+test_whitespace_tolerated (test_dates_mixed.NormalizeDateTests.test_whitespace_tolerated) ... ok
 
 ----------------------------------------------------------------------
-Ran 17 tests in 0.853s
+Ran 26 tests in 1.243s
 
 OK
