@@ -1,0 +1,24 @@
+/tmp/pylibs/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+test_batch_idempotent_and_conflict_rejects_whole_batch (test_api.ApiTestCase.test_batch_idempotent_and_conflict_rejects_whole_batch) ... ok
+test_bill_snapshot_backfill_regroup_and_restart (test_api.ApiTestCase.test_bill_snapshot_backfill_regroup_and_restart) ... ok
+test_health_and_docs (test_api.ApiTestCase.test_health_and_docs) ... ok
+test_validation_errors (test_api.ApiTestCase.test_validation_errors) ... ok
+test_equal_fractions_tie_break_by_serial (test_clearing.AllocationTests.test_equal_fractions_tie_break_by_serial) ... ok
+test_exact_proportions_no_leftover (test_clearing.AllocationTests.test_exact_proportions_no_leftover) ... ok
+test_exact_tie_three_way_serial_order (test_clearing.AllocationTests.test_exact_tie_three_way_serial_order) ... ok
+test_operator_totals_and_flat_seq (test_clearing.AllocationTests.test_operator_totals_and_flat_seq) ... ok
+test_remainder_priority_beats_serial_order (test_clearing.AllocationTests.test_remainder_priority_beats_serial_order) ... ok
+test_remainder_ranking_overrides_serial (test_clearing.AllocationTests.test_remainder_ranking_overrides_serial) ... ok
+test_single_member_gets_full_fare (test_clearing.AllocationTests.test_single_member_gets_full_fare) ... ok
+test_cards_grouped_independently_and_ordered (test_clearing.GroupWindowTests.test_cards_grouped_independently_and_ordered) ... ok
+test_same_minute_sorted_by_serial (test_clearing.GroupWindowTests.test_same_minute_sorted_by_serial) ... ok
+test_strict_60_minute_boundary (test_clearing.GroupWindowTests.test_strict_60_minute_boundary) ... ok
+test_random_groups_sum_and_cap (test_clearing.InvariantPropertyTests.test_random_groups_sum_and_cap) ... ok
+test_natural_order (test_clearing.SerialSortKeyTests.test_natural_order) ... ok
+test_numeric_strings (test_clearing.SerialSortKeyTests.test_numeric_strings) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.853s
+
+OK

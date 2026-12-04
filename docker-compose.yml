@@ -1,0 +1,16 @@
+services:
+  clearing:
+    build: .
+    image: bus-clearing:latest
+    container_name: bus-clearing
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在命名卷中，容器重启/重建后账与明细原样保留
+      CLEARING_DB_PATH: /data/clearing.db
+    volumes:
+      - clearing-data:/data
+
+volumes:
+  clearing-data:
